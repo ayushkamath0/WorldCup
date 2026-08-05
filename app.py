@@ -299,9 +299,6 @@ def api_request(endpoint: str, api_key: str, params: dict = None, max_retries: i
     url     = f"{API_BASE_URL}/{endpoint}"
     headers = {"X-Auth-Token": api_key}
 
-    # Transient network blips (a dropped handshake, a slow DNS lookup, one
-    # lost packet) shouldn't surface as a user-facing error on the first
-    # failure — retry a couple of times with a short backoff before giving up.
     r = None
     last_exc = None
     for attempt in range(max_retries + 1):
@@ -314,7 +311,6 @@ def api_request(endpoint: str, api_key: str, params: dict = None, max_retries: i
         except requests.exceptions.ConnectionError as exc:
             last_exc = ("connection", exc)
         except requests.exceptions.RequestException as exc:
-            # Not a transient blip (e.g. malformed URL) — no point retrying.
             st.error(f"Network error: {exc}")
             return {}
         if attempt < max_retries:
@@ -359,27 +355,6 @@ def check_api_key(api_key: str):
 
 
 def _regulation_score(score_obj: dict | None) -> tuple[int | None, int | None]:
-    """
-    Extract "goals for" from a football-data.org v4 `score` node, guaranteed to
-    EXCLUDE penalty shootout goals.
-
-    football-data.org v4 score object shape:
-        {
-          "winner":    "HOME_TEAM" | "AWAY_TEAM" | "DRAW" | None,
-          "duration":  "REGULAR" | "EXTRA_TIME" | "PENALTY_SHOOTOUT",
-          "fullTime":  {"home": int, "away": int},   # final goals - EXCLUDES penalties
-          "halfTime":  {"home": int, "away": int},
-          "extraTime": {"home": int, "away": int},   # goals scored *within* ET only
-          "penalties": {"home": int, "away": int},   # shootout goals - NEVER "goals for"
-        }
-
-    `fullTime` is the cumulative score at the end of play (90 min, or 120 min if
-    extra time was needed) and by API design never includes penalty-shootout
-    goals - those only ever live under the separate `penalties` node. Every
-    stat in this app (GF/Game, GA/Game, Attack/Defense, etc.) should read goals
-    through this helper rather than touching `score` directly, so a shootout
-    can never inflate a team's goals-for tally.
-    """
     reg = score_obj.get("regularTime")
     if reg and reg.get("home") is not None:
         return reg.get("home"), reg.get("away")
@@ -417,7 +392,6 @@ def _scrape_get(url: str, timeout: int = 12) -> BeautifulSoup | None:
 # 5. FOOTBALL-DATA.ORG FETCH FUNCTIONS
 # ============================================================================
 
-# API Optimization: Raised from 300 to 3600 seconds to fit Community Cloud rate limits
 @st.cache_data(ttl=3600, show_spinner="Fetching upcoming fixtures...")
 def get_fixtures(api_key, league_id, season, next_n=15) -> pd.DataFrame:
     payload = api_request(f"competitions/{league_id}/matches", api_key,
@@ -441,7 +415,6 @@ def get_fixtures(api_key, league_id, season, next_n=15) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-# API Optimization: Raised from 300 to 3600 seconds to fit Community Cloud rate limits
 @st.cache_data(ttl=3600, show_spinner="Fetching recent results...")
 def get_results(api_key, league_id, season, last_n=15) -> pd.DataFrame:
     payload = api_request(f"competitions/{league_id}/matches", api_key,
@@ -596,7 +569,6 @@ def _time_decay_weights(n: int, decay_rate: float = TIME_DECAY_RATE) -> list[flo
     return [math.exp(decay_rate * (i / (n - 1))) for i in range(n)]
 
 
-# API Optimization: Raised from 300 to 14400 seconds (4 Hours) to fit Community Cloud rate limits
 @st.cache_data(ttl=14400, show_spinner="Calculating team ratings...")
 def get_team_stats(api_key, league_id, season) -> pd.DataFrame:
     cols = ["Rank", "Team", "Games Played", "Goals For", "Goals Against",
@@ -682,31 +654,24 @@ def get_team_stats(api_key, league_id, season) -> pd.DataFrame:
 
             weighted_points += w * match_pts
 
-            # RECTIFIED BELIEVABLE LOGIC:
             opp_elo = _lookup_elo_rating(m["opp"], rankings)
             if opp_elo is None:
                 opp_elo = global_avg_elo if global_avg_elo is not None else 1500.0
 
-            # Accumulate the weighted opponent Elo so sos_elo below is never
-            # a 0.0/0.0 division — this is what was missing before.
             weighted_opp_elo   += w * opp_elo
             opp_elo_weight_sum += w
 
-            # 1. DAMPEN THE SoS EFFECT: Only refine the stats, do not overwrite them
             if global_avg_elo and global_avg_elo > 0:
                 strength_mult = 1.0 + 0.35 * math.log(opp_elo / global_avg_elo)
             else:
                 strength_mult = 1.0
 
-            # Tighten the bounds so stats can never be distorted by more than 15%
             strength_mult = max(min(strength_mult, 1.15), 0.85)
 
-            # 2. STRIP PENALTIES FOR CALCULATIONS: Ensure we only parse numeric regulation/ET goals
             try:
                 gf_eff = float(m["gf"])
                 ga_eff = float(m["ga"])
             except ValueError:
-                # If a string like '2 (4)' somehow slipped in, extract just the base score
                 gf_eff = float(str(m["gf"]).split()[0])
                 ga_eff = float(str(m["ga"]).split()[0])
 
@@ -749,7 +714,6 @@ def get_team_stats(api_key, league_id, season) -> pd.DataFrame:
     return out
 
 
-# API Optimization: Raised from 300 to 14400 seconds (4 Hours) to fit Community Cloud rate limits
 @st.cache_data(ttl=14400, show_spinner="Fetching World Cup matches...")
 def get_world_cup_matches(api_key, season, league_id=WORLD_CUP_LEAGUE_ID) -> pd.DataFrame:
     payload = api_request(f"competitions/{league_id}/matches", api_key, {"season": season})
@@ -776,7 +740,6 @@ def get_world_cup_matches(api_key, season, league_id=WORLD_CUP_LEAGUE_ID) -> pd.
     return pd.DataFrame(rows)
 
 
-# API Optimization: Raised from 300 to 14400 seconds (4 Hours) to fit Community Cloud rate limits
 @st.cache_data(ttl=14400, show_spinner="Fetching World Cup groups...")
 def get_world_cup_groups(api_key, season, league_id=WORLD_CUP_LEAGUE_ID) -> dict:
     raw = api_request(f"competitions/{league_id}/standings", api_key, {"season": season})
@@ -979,11 +942,6 @@ def fetch_team_saf(team_name: str) -> dict:
 
 
 def render_saf_breakdown_card(team_name: str, saf_data: dict):
-    # NOTE: `composite` is computed upstream from ALL FIVE underlying factors
-    # (tactical, form, fitness, league, experience) — that math is completely
-    # untouched. Only the *visible* rows are restricted here; Tactical Fit,
-    # Club Form, and League Strength still feed the composite score, they're
-    # just no longer rendered as individual rows to the end-user.
     composite = saf_data.get("composite", 0.80)
 
     source_map = {
@@ -993,8 +951,6 @@ def render_saf_breakdown_card(team_name: str, saf_data: dict):
 
     st.markdown(f"**{team_name}**", unsafe_allow_html=True)
 
-    # Composite SAF progress bar (replaces the old static badge with a
-    # visual bar consistent with the per-factor rows below it)
     comp_pct   = int(composite * 100)
     comp_color = "#2ecc71" if composite >= 0.85 else ("#f39c12" if composite >= 0.70 else "#e74c3c")
     st.markdown(
@@ -1051,7 +1007,6 @@ def calculate_expected_goals(team_a_stats, team_b_stats,
     a_atk = (team_a_stats["GF/Game"] * ma) / lgf
     b_atk = (team_b_stats["GF/Game"] * mb) / lgf
     
-    # Defensive Floor Check: Prevent GA/Game from suppressing attack too heavily
     a_def = (max(team_a_stats["GA/Game"], 0.6) / ma) / lga
     b_def = (max(team_b_stats["GA/Game"], 0.6) / mb) / lga
     
@@ -1117,7 +1072,6 @@ def simulate_match_winner(team_a, team_b, ratings_lookup, lgf, lga,
     if r < hw:
         return team_a
     if r < hw + dr:
-        # Standardize tie-breakers strictly to baseline Rating
         ra_ = sa.get("Rating", 0.5)
         rb_ = sb.get("Rating", 0.5)
         tot = ra_ + rb_
@@ -1159,7 +1113,6 @@ def simulate_knockout_bracket(teams, ratings_lookup, lgf, lga, saf_lookup=None, 
 def simulate_knockout_bracket_locked(teams, ratings_lookup, lgf, lga,
                                      saf_lookup=None, model_bundle=None,
                                      fixed_results=None):
-    """Simulate the bracket while honoring already completed fixtures."""
     fixed_results = fixed_results or {}
     current_round = list(teams)
     finalists = None
@@ -1195,9 +1148,6 @@ def simulate_knockout_bracket_locked(teams, ratings_lookup, lgf, lga,
 def run_world_cup_simulation(groups, ratings_lookup, league_avg_gf, league_avg_ga,
                               n_sims=10000, saf_lookup=None, model_bundle=None,
                               fixed_results=None) -> pd.DataFrame:
-    """
-    Monte Carlo WC 2026 simulation starting from the confirmed Round of 32 bracket.
-    """
     bracket = [
         # --- Left Side of Bracket ---
         "Germany", "Paraguay",               
@@ -1252,7 +1202,6 @@ def run_world_cup_simulation(groups, ratings_lookup, league_avg_gf, league_avg_g
                 semi_count[norm_s] += 1
 
         if sim % every == 0:
-            # DYNAMIC ATTENTION HOOK: Generate a fast, chaotic live tournament headline on the fly
             pct_complete = min(sim / n_sims, 1.0)
             
             if pct_complete < 0.25:
@@ -1288,9 +1237,6 @@ def run_world_cup_simulation(groups, ratings_lookup, league_avg_gf, league_avg_g
 # ============================================================================
 
 def render_visual_bracket():
-    """
-    Renders the official World Cup 2026 Round of 32 tournament tree layout.
-    """
     left_side = [
         ("Germany", "Paraguay"), ("France", "Sweden"),
         ("South Africa", "Canada"), ("Netherlands", "Morocco"),
@@ -1368,8 +1314,6 @@ def render_visual_bracket():
         margin-bottom: 8px;
         filter: drop-shadow(0 0 10px rgba(241,196,15,0.4));
     }
-    /* Mobile: swap truncation for wrapping so team names are never clipped.
-       Sidebar is untouched — these rules are scoped to bracket classes only. */
     @media (max-width: 768px) {
         .bracket-container {
             min-width: 0;
@@ -1485,7 +1429,7 @@ def _bracket_css() -> str:
         margin: 16px 0 24px 0;
     }
     .wc-bracket-grid {
-        min-width: 1460px; /* 📊 Relaxation adjustments to secure full text expansion */
+        min-width: 1460px;
         display: grid;
         grid-template-columns: 1.25fr 1.15fr 1.05fr .95fr 1.15fr .95fr 1.05fr 1.15fr 1.25fr;
         column-gap: 16px;
@@ -1558,7 +1502,7 @@ def _bracket_css() -> str:
     }
     .bracket-team-row {
         display: grid;
-        grid-template-columns: 14px minmax(0, 1fr) 52px; /* Adjusted columns */
+        grid-template-columns: 14px minmax(0, 1fr) 52px;
         align-items: center;
         gap: 6px;
         min-height: 27px;
@@ -1570,7 +1514,7 @@ def _bracket_css() -> str:
     .team-flag { text-align: center; font-size: 14px; }
     .team-name {
         min-width: 0;
-        white-space: nowrap; /* 💻 Disabled character clipping text ellipsis entirely */
+        white-space: nowrap;
         font-size: 11.5px;
         font-weight: 600;
     }
@@ -1624,18 +1568,10 @@ def _bracket_css() -> str:
     .center-core .matchup-card::before,
     .center-core .matchup-card::after { display: none; }
 
-    /* ─────────────────────────────────────────────────────────────────
-       📱 RESPONSIVE MOBILE-FIRST OVERRIDE
-       Below 900px the 9-column horizontal grid is fully unrolled into a
-       single scrollable vertical column-flex stack. DOM order already
-       reads Left R32 → R16 → QF → SF → Center (Final/Champion/Third) →
-       Right SF → QF → R16 → R32, so flipping display:grid → flex column
-       preserves a logical top-to-bottom bracket narrative on phones.
-       ───────────────────────────────────────────────────────────────── */
     @media (max-width: 900px) {
         .wc-bracket-shell {
             padding: 12px 10px;
-            overflow-x: hidden;          /* no more horizontal clipping/scrolling */
+            overflow-x: hidden;
         }
         .wc-bracket-grid {
             display: flex;
@@ -1661,8 +1597,6 @@ def _bracket_css() -> str:
             text-align: left;
             padding-left: 2px;
         }
-        /* Connector lines are drawn assuming a horizontal left/right grid;
-           they render as stray artifacts once stacked vertically, so hide them. */
         .matchup-card::after,
         .matchup-card::before,
         .bracket-left .matchup-card::after,
@@ -1682,7 +1616,7 @@ def _bracket_css() -> str:
             padding: 6px 0;
         }
         .team-name {
-            white-space: normal;         /* allow wrapping instead of clipping */
+            white-space: normal;
             overflow-wrap: anywhere;
             word-break: break-word;
             font-size: 13px;
@@ -1817,7 +1751,6 @@ def _fixture_match_ref(row: pd.Series):
 
 
 def _fixture_score(row: pd.Series) -> tuple[str, str]:
-    # 1. Prioritize the raw API dictionary if we saved it during the fetch
     raw_score = row.get("Raw Score")
     if isinstance(raw_score, dict) and raw_score:
         ft = raw_score.get("fullTime") or {}
@@ -1827,14 +1760,11 @@ def _fixture_score(row: pd.Series) -> tuple[str, str]:
         af = ft.get("away")
         
         if hf is not None and af is not None:
-            # If penalties exist, append them (e.g., "1 (3) - 1 (2)")
             if pen and pen.get("home") is not None and pen.get("away") is not None:
                 return f"{hf} ({pen.get('home')})", f"{af} ({pen.get('away')})"
             
-            # Otherwise return true full time (which includes Extra Time goals)
             return str(hf), str(af)
             
-    # 2. Fallback for hardcoded results (like _FALLBACK_KNOCKOUT_RESULTS_2026)
     hg = row.get("Home Goals")
     ag = row.get("Away Goals")
     if pd.notna(hg) and pd.notna(ag):
@@ -1843,7 +1773,6 @@ def _fixture_score(row: pd.Series) -> tuple[str, str]:
         except Exception:
             return str(hg), str(ag)
             
-    # 3. Final string parsing fallback
     score_str = row.get("Score")
     if isinstance(score_str, str) and "-" in score_str:
         parts = re.split(r"\s*[-:]\s*", score_str.strip())
@@ -1856,14 +1785,12 @@ def _fixture_winner(row: pd.Series) -> str | None:
     if str(row.get("Status", "")).upper() != "FINISHED":
         return None
         
-    # 1. Trust the API's direct determination of who won the match/shootout
     api_winner = str(row.get("Winner", "") or "").upper()
     if api_winner == "HOME_TEAM":
         return row.get("Home")
     if api_winner == "AWAY_TEAM":
         return row.get("Away")
         
-    # 2. Fallback to regulation goals if Winner token is missing
     try:
         hg = float(row.get("Home Goals"))
         ag = float(row.get("Away Goals"))
@@ -1876,7 +1803,6 @@ def _fixture_winner(row: pd.Series) -> str | None:
 
 def _team_key(name) -> str:
     cleaned = re.sub(r"[^a-z0-9]+", "", str(name or "").lower())
-    # OVERRIDES FOR USA AND BOSNIA FIXTURE MATCHING
     if cleaned in ("usa", "unitedstates", "unitedstatesofamerica"):
         return "usa"
     if cleaned in ("bosniaandherzegovina", "bosniaherz", "bosniaherzegovina", "bosnia"):
@@ -1961,13 +1887,6 @@ def _progression_card(title: str, first: str | None, second: str | None,
     return _match_card(title, first_entry, second_entry), winner, loser
 
 
-# Manually-curated snapshot of confirmed Round-of-16 results, current as of
-# July 8, 2026. This exists purely as a fallback for when the upstream API
-# feed is lagging/incomplete (e.g. free-tier rate limits, caching, or a
-# competition's `Stage` field not being populated yet) - it is NEVER allowed
-# to override a real row that the API already returned. Once the live feed
-# reliably carries R16+ data this block is safe to delete; nothing else
-# depends on it.
 _FALLBACK_KNOCKOUT_RESULTS_2026: list[dict] = [
     {"Home": "Morocco",     "Away": "Canada",      "Home Goals": 3, "Away Goals": 0, "Winner": "HOME_TEAM", "Status": "FINISHED", "Stage": "ROUND_OF_16"},
     {"Home": "France",      "Away": "Paraguay",    "Home Goals": 1, "Away Goals": 0, "Winner": "HOME_TEAM", "Status": "FINISHED", "Stage": "ROUND_OF_16"},
@@ -1976,18 +1895,13 @@ _FALLBACK_KNOCKOUT_RESULTS_2026: list[dict] = [
     {"Home": "Spain",       "Away": "Portugal",    "Home Goals": 1, "Away Goals": 0, "Winner": "HOME_TEAM", "Status": "FINISHED", "Stage": "ROUND_OF_16"},
     {"Home": "Belgium",     "Away": "USA",         "Home Goals": 4, "Away Goals": 1, "Winner": "HOME_TEAM", "Status": "FINISHED", "Stage": "ROUND_OF_16"},
     {"Home": "Argentina",   "Away": "Egypt",       "Home Goals": 3, "Away Goals": 2, "Winner": "HOME_TEAM", "Status": "FINISHED", "Stage": "ROUND_OF_16"},
-    # Draw after 120 minutes; Switzerland advanced 4-3 on penalties. Goal
-    # totals reflect regulation/ET only, per the same no-penalties-in-GF rule
-    # applied everywhere else in this file (see `_regulation_score`).
     {"Home": "Switzerland", "Away": "Colombia",    "Home Goals": 0, "Away Goals": 0, "Winner": "HOME_TEAM", "Status": "FINISHED", "Stage": "ROUND_OF_16"},
 ]
 
 
 def _fixture_pair_lookup(wc_fixtures_df: pd.DataFrame) -> dict[tuple[str, str], pd.Series]:
-    """Maps every knockout-stage fixture to its team-pair key, prioritizing API data."""
     lookup: dict[tuple[str, str], pd.Series] = {}
     
-    # 1. First, process all real API data from the fixture feed
     if wc_fixtures_df is not None and not wc_fixtures_df.empty:
         knockout_stage_codes = {code for code, _ in KNOCKOUT_STAGE_ORDER}
         for _, row in wc_fixtures_df.iterrows():
@@ -1997,14 +1911,11 @@ def _fixture_pair_lookup(wc_fixtures_df: pd.DataFrame) -> dict[tuple[str, str], 
             home, away = row.get("Home"), row.get("Away")
             if not _is_confirmed_team(home) or not _is_confirmed_team(away):
                 continue
-            # Real API data takes precedence; just overwrite/set it
             lookup[_pair_key(home, away)] = row
 
-    # 2. Only fill in gaps with fallback results if the pair isn't already known
     for fallback_row in _FALLBACK_KNOCKOUT_RESULTS_2026:
         key = _pair_key(fallback_row["Home"], fallback_row["Away"])
         if key not in lookup:
-            # Cast fallback dict to a Series to maintain API-like attribute access
             lookup[key] = pd.Series(fallback_row)
 
     return lookup
@@ -2014,11 +1925,9 @@ def _live_progression_card(title: str, first: str | None, second: str | None,
                            fixture_pair_lookup: dict[tuple[str, str], pd.Series]
                            ) -> tuple[dict, str | None, str | None]:
     
-    # If both are missing, it's a completely unseeded bracket slot
     if not first and not second:
         return _match_card(title, _blank_entry(), _blank_entry()), None, None
 
-    # If both teams are known, look up if they have played each other yet
     if first and second:
         row = fixture_pair_lookup.get(_pair_key(first, second))
         if row is not None:
@@ -2043,8 +1952,6 @@ def _live_progression_card(title: str, first: str | None, second: str | None,
             loser = second if is_first_winner else (first if is_second_winner else None)
             return card, winner, loser
 
-    # --- NEW PARTIAL ROUND FILLER EDGE CASE ---
-    # If one team is known but their opponent is still TBD, fill the known team slot!
     first_entry = _entry(first) if first else _blank_entry()
     second_entry = _entry(second) if second else _blank_entry()
     
@@ -2066,10 +1973,8 @@ def build_live_bracket_state(wc_fixtures_df: pd.DataFrame) -> dict:
     left_r32, right_r32 = [], []
     left_winners, right_winners = [], []
 
-    # --- LEFT SIDE ROUND OF 32 ---
     for ref in LEFT_R32_MATCH_REFS:
         card, winner, _ = _live_r32_card(ref, fixture_by_ref)
-        # FALLBACK SAFETY: If the API missing row scenario triggers, look up by team pair defaults
         if not winner:
             default_home, default_away = DEFAULT_R32_TEAMS.get(ref, (None, None))
             if default_home and default_away:
@@ -2077,7 +1982,6 @@ def build_live_bracket_state(wc_fixtures_df: pd.DataFrame) -> dict:
                 if p_row is not None:
                     winner = _fixture_winner(p_row)
                     
-                    # Prevent inverted scores by aligning Home/Away with the Bracket default order
                     row_home = str(p_row.get("Home", ""))
                     if _team_key(row_home) == _team_key(default_home):
                         home_score, away_score = _fixture_score(p_row)
@@ -2086,7 +1990,6 @@ def build_live_bracket_state(wc_fixtures_df: pd.DataFrame) -> dict:
                         
                     status = str(p_row.get("Status", ""))
                     
-                    # Guarantee the string matches perfectly for the CSS green highlight
                     is_home_winner = _team_key(winner) == _team_key(default_home) if winner else False
                     is_away_winner = _team_key(winner) == _team_key(default_away) if winner else False
                     
@@ -2100,10 +2003,8 @@ def build_live_bracket_state(wc_fixtures_df: pd.DataFrame) -> dict:
         left_r32.append(card)
         left_winners.append(winner)
 
-    # --- RIGHT SIDE ROUND OF 32 ---
     for ref in RIGHT_R32_MATCH_REFS:
         card, winner, _ = _live_r32_card(ref, fixture_by_ref)
-        # FALLBACK SAFETY: If the API missing row scenario triggers, look up by team pair defaults
         if not winner:
             default_home, default_away = DEFAULT_R32_TEAMS.get(ref, (None, None))
             if default_home and default_away:
@@ -2111,7 +2012,6 @@ def build_live_bracket_state(wc_fixtures_df: pd.DataFrame) -> dict:
                 if p_row is not None:
                     winner = _fixture_winner(p_row)
                     
-                    # Prevent inverted scores by aligning Home/Away with the Bracket default order
                     row_home = str(p_row.get("Home", ""))
                     if _team_key(row_home) == _team_key(default_home):
                         home_score, away_score = _fixture_score(p_row)
@@ -2120,7 +2020,6 @@ def build_live_bracket_state(wc_fixtures_df: pd.DataFrame) -> dict:
                         
                     status = str(p_row.get("Status", ""))
                     
-                    # Guarantee the string matches perfectly for the CSS green highlight
                     is_home_winner = _team_key(winner) == _team_key(default_home) if winner else False
                     is_away_winner = _team_key(winner) == _team_key(default_away) if winner else False
                     
@@ -2199,11 +2098,6 @@ def build_simulated_bracket_state(ratings_lookup: dict, lgf: float, lga: float,
         return ratings_lookup.get(team, {}).get("Rating", 0.5)
 
     def play_card(title: str, team_a: str, team_b: str, ref=None, is_r32=False) -> tuple[dict, str, str, float, float]:
-        # team_a/team_b always come in DEFAULT_R32_TEAMS[ref] structural order
-        # (see the R32 loop below) — everything here must key off _team_key()
-        # normalization rather than raw string equality, since the API's
-        # home/away/winner strings (aliases like "Bosnia & Herz.") won't
-        # always match the literal names in DEFAULT_R32_TEAMS.
         known = fixed_results.get(_pair_key(team_a, team_b))
         if known:
             k_team_a = _team_key(team_a)
@@ -2214,8 +2108,6 @@ def build_simulated_bracket_state(ratings_lookup: dict, lgf: float, lga: float,
             loser = team_b if winner == team_a else team_a
             win_pct, lose_pct = 100.0, 0.0
 
-            # Align scores to team_a/team_b's structural position, not
-            # whatever order the API happened to report home/away in.
             if k_home == k_team_a:
                 score_a = known.get("home_score", "")
                 score_b = known.get("away_score", "")
@@ -2227,7 +2119,6 @@ def build_simulated_bracket_state(ratings_lookup: dict, lgf: float, lga: float,
                 team_a, team_b, ratings_lookup, lgf, lga, saf_lookup, model_bundle
             )
 
-            # --- Always trust the direct head-to-head outcome ---
             winner = calc_winner
             loser = calc_loser
             prob_a = calc_win_pct if team_a == calc_winner else calc_lose_pct
@@ -2238,9 +2129,6 @@ def build_simulated_bracket_state(ratings_lookup: dict, lgf: float, lga: float,
             win_pct = prob_a if team_a == winner else prob_b
             lose_pct = prob_b if team_a == winner else prob_a
 
-        # Normalized winner comparison so the green "winner" style reliably
-        # applies even when `winner` came back as an aliased/differently
-        # cased string from the fixed-results lookup.
         k_team_a = _team_key(team_a)
         k_team_b = _team_key(team_b)
         k_winner = _team_key(winner)
@@ -2265,8 +2153,6 @@ def build_simulated_bracket_state(ratings_lookup: dict, lgf: float, lga: float,
 
     left_winners, right_winners = [], []
     for ref in LEFT_R32_MATCH_REFS:
-        # a, b are pulled directly from DEFAULT_R32_TEAMS in bracket order —
-        # this ordering is what play_card's team_a/team_b now strictly honor.
         a, b = DEFAULT_R32_TEAMS[ref]
         card, winner, _, _, _ = play_card("R32", a, b, ref=ref, is_r32=True)
         left_r32.append(card)
@@ -2322,14 +2208,18 @@ def _ticker_items_from_data(live_df: pd.DataFrame, results_df: pd.DataFrame, max
             ag = row.get("Away Goals")
             try:
                 is_draw = (float(hg) == float(ag))
-            except:
+            except Exception:
                 is_draw = "-" in score and score.split("-")[0].strip() == score.split("-")[1].strip()
 
             ticker_str = f"⚽ {home} {score} {away}"
             
+            # --- Initialize default fallback variables to avoid UnboundLocalError ---
+            favorite = None
+            underdog = None
+
             if is_draw:
                 ticker_str = f'<span class="ticker-red">{ticker_str}</span>'
-            elif winner:  # Removed strict "and rankings" requirement check
+            else:
                 home_elo = _lookup_elo_rating(home, rankings) if rankings else 1500
                 away_elo = _lookup_elo_rating(away, rankings) if rankings else 1500
                 home_elo = home_elo or 1500
@@ -2337,12 +2227,12 @@ def _ticker_items_from_data(live_df: pd.DataFrame, results_df: pd.DataFrame, max
                 
                 favorite = home if home_elo >= away_elo else away
                 underdog = away if home_elo >= away_elo else home
-                
 
-            if _team_key(winner) == _team_key(favorite):
-               ticker_str = f'<span class="ticker-green">{ticker_str}</span>'
-            elif _team_key(winner) == _team_key(underdog):
-               ticker_str = f'<span class="ticker-red">{ticker_str}</span>'
+            # Safely check presence before string comparison
+            if winner and favorite and _team_key(winner) == _team_key(favorite):
+                ticker_str = f'<span class="ticker-green">{ticker_str}</span>'
+            elif winner and underdog and _team_key(winner) == _team_key(underdog):
+                ticker_str = f'<span class="ticker-red">{ticker_str}</span>'
 
             items.append(ticker_str)
 
@@ -2371,7 +2261,6 @@ def render_live_ticker(live_df: pd.DataFrame, results_df: pd.DataFrame):
         </div>
     </div>
     <style>
-    /* Add your new classes here */
     .ticker-red {{ color: #e74c3c !important; font-weight: 700; }}
     .ticker-green {{ color: #2ecc71 !important; font-weight: 700; }}
     
@@ -2417,12 +2306,10 @@ def compute_active_teams(fixtures_df: pd.DataFrame) -> set[str]:
     if fixtures_df is None or fixtures_df.empty or "Status" not in fixtures_df.columns:
         return set()
         
-    # 1. Base check: Anyone in an upcoming or live match is active
     upcoming = fixtures_df[fixtures_df["Status"].isin(ACTIVE_FIXTURE_STATUSES)]
     active_teams = set(upcoming.get("Home", pd.Series(dtype=str)).tolist()) | \
                    set(upcoming.get("Away", pd.Series(dtype=str)).tolist())
                    
-    # 2. Pipeline check: Carry over winners who are in limbo between rounds
     completed_knockout = fixtures_df[
         (fixtures_df["Status"] == "FINISHED") & 
         (fixtures_df["Stage"].isin(["ROUND_OF_16", "QUARTER_FINALS", "SEMI_FINALS"]))
@@ -2437,9 +2324,6 @@ def compute_active_teams(fixtures_df: pd.DataFrame) -> set[str]:
 
 
 def compute_confirmed_teams(fixtures_df: pd.DataFrame) -> set[str]:
-    """Match Predictor variant: the [IN]/[OUT] label here is meant to reflect
-    settled, on-the-record results only, so it only looks at FINISHED matches
-    and ignores SCHEDULED/TIMED/IN_PLAY fixtures entirely."""
     if fixtures_df is None or fixtures_df.empty or "Status" not in fixtures_df.columns:
         return set()
     completed = fixtures_df[fixtures_df["Status"].isin(COMPLETED_FIXTURE_STATUSES)]
@@ -2449,7 +2333,6 @@ def compute_confirmed_teams(fixtures_df: pd.DataFrame) -> set[str]:
 
 
 def render_live_knockout_bracket(wc_fixtures_df: pd.DataFrame):
-    """Displays the live knockout tree from confirmed API match refs 73-88."""
     st.subheader("Live Knockout Bracket")
     if wc_fixtures_df is None or wc_fixtures_df.empty:
         st.info("Knockout bracket data is not available yet; placeholder slots are shown below.")
@@ -2458,11 +2341,9 @@ def render_live_knockout_bracket(wc_fixtures_df: pd.DataFrame):
     render_horizontal_bracket(build_live_bracket_state(wc_fixtures_df))
 
 def _inject_global_css():
-    """App-wide CSS: compact About-tab typography."""
     st.markdown(
         """
         <style>
-        /* Compact About-tab typography (mobile-friendly) */
         .about-hero {
             background-color:#1e293b;
             padding:14px 18px;
@@ -2542,9 +2423,6 @@ def _inject_global_css():
 
 
 def _inject_tab_nav_css():
-    """Styles the st.radio-based navigation bar to visually read as st.tabs,
-    while remaining fully controllable via st.session_state['active_tab']
-    (native st.tabs offers no such programmatic control)."""
     st.markdown(
         """
         <style>
@@ -2588,18 +2466,15 @@ def _inject_tab_nav_css():
 
 
 def render_tab_nav() -> str:
-    # 1. Look for a redirect request
     if "nav_redirect" in st.session_state and st.session_state["nav_redirect"]:
         st.session_state["active_tab"] = st.session_state["nav_redirect"]
-        st.session_state["nav_redirect"] = None # Clear it immediately
+        st.session_state["nav_redirect"] = None
         
-    # 2. Ensure default
     if "active_tab" not in st.session_state:
         st.session_state["active_tab"] = TAB_LABELS[0]
 
     _inject_tab_nav_css()
     
-    # 3. The radio is now driven by 'active_tab'
     return st.radio(
         "Navigation",
         TAB_LABELS,
@@ -2608,7 +2483,6 @@ def render_tab_nav() -> str:
         label_visibility="collapsed",
     )
 
-# Refactored: Visual settings bar fully removed out of existence. Secrets are resolved securely and defaults are pinned.
 def render_sidebar():
     api_key = st.secrets.get("FOOTBALL_API_KEY", "")
     return api_key, WORLD_CUP_LEAGUE_ID, WORLD_CUP_SEASON, 30
@@ -2648,7 +2522,6 @@ def render_about_tab():
 
     st.markdown("---")
 
-    # Track 1: Recent Form
     st.markdown(
         """
         <h4 class="about-track"><span style="color:#3498db; font-weight:bold;">Recent Form & Nostalgia Decay</span></h4>
@@ -2664,7 +2537,6 @@ def render_about_tab():
         unsafe_allow_html=True,
     )
 
-    # Track 2: SoS
     st.markdown(
         """
         <h4 class="about-track"><span style="color:#e67e22; font-weight:bold;">Strength of Schedule (SoS) scaling</span></h4>
@@ -2673,7 +2545,6 @@ def render_about_tab():
         unsafe_allow_html=True,
     )
 
-    # Track 3: Elo Baseline
     st.markdown(
         """
         <h4 class="about-track"><span style="color:#9b59b6; font-weight:bold;">Live Elo Integration</span></h4>
@@ -2682,7 +2553,6 @@ def render_about_tab():
         unsafe_allow_html=True,
     )
 
-    # Track 4: Poisson distribution
     st.markdown(
         """
         <h4 class="about-track"><span style="color:#2ecc71; font-weight:bold;">Poisson Exact Scoreline Matrix</span></h4>
@@ -2691,7 +2561,6 @@ def render_about_tab():
         unsafe_allow_html=True,
     )
 
-    # Track 5: Monte Carlo format simulations
     st.markdown(
         """
         <h4 class="about-track"><span style="color:#f1c40f; font-weight:bold;">Stochastic Monte Carlo Bracket Simulations</span></h4>
@@ -2768,7 +2637,6 @@ def _build_insight_cards(team_stats_df: pd.DataFrame, active_teams: set[str],
     active_df = df[df["Team"].isin(active_teams)] if active_teams else df
     cards = []
 
-    # --- 1. Battle-Tested (never "None") ---
     bt_pool = active_df if not active_df.empty else df
     if "SoS" in bt_pool.columns and bt_pool["SoS"].notna().any():
         idx = bt_pool["SoS"].idxmax()
@@ -2778,7 +2646,6 @@ def _build_insight_cards(team_stats_df: pd.DataFrame, active_teams: set[str],
         row = bt_pool.sort_values("Rating", ascending=False).iloc[0]
         cards.append(("👹", "Battle-Tested", row["Team"], f"Rating {row['Rating']:.3f}"))
 
-    # --- 2. Dark Horse (never "None") — pure underdog: low Elo Mod, high Rating ---
     dh_pool_source = active_df if not active_df.empty else df
     if "Elo Mod" in dh_pool_source.columns and "Rating" in dh_pool_source.columns:
         if len(dh_pool_source) > 3:
@@ -2799,7 +2666,6 @@ def _build_insight_cards(team_stats_df: pd.DataFrame, active_teams: set[str],
         row = dh_pool_source.sort_values("Rating", ascending=False).iloc[0]
         cards.append(("🚀", "Dark Horse", row["Team"], f"Rating {row['Rating']:.3f}"))
 
-    # --- 3. Best Form (Safe indexing) ---
     if not active_df.empty and "PPG" in active_df.columns and active_df["PPG"].notna().any():
         row = active_df.loc[active_df["PPG"].idxmax()]
         cards.append(("🏆", "Best Form", row["Team"], f"{row['PPG']:.2f} PPG"))
@@ -2807,41 +2673,29 @@ def _build_insight_cards(team_stats_df: pd.DataFrame, active_teams: set[str],
         row = df.loc[df["PPG"].idxmax()]
         cards.append(("🏆", "Best Form", row["Team"], f"{row['PPG']:.2f} PPG"))
 
-    # --- 4. Goal Machine (Safe indexing) ---
     if not active_df.empty and "GF/Game" in active_df.columns and active_df["GF/Game"].notna().any():
         row = active_df.loc[active_df["GF/Game"].idxmax()]
         cards.append(("⚔️", "Goal Machine", row["Team"], f"{row['GF/Game']:.2f} GF/Game"))
     else:
         cards.append(("⚔️", "Goal Machine", "None", "—"))
 
-    # --- 5. Fortress (Safe indexing) ---
     if not active_df.empty and "GA/Game" in active_df.columns and active_df["GA/Game"].notna().any():
         row = active_df.loc[active_df["GA/Game"].idxmin()]
         cards.append(("🛡️", "Fortress", row["Team"], f"{row['GA/Game']:.2f} GA/Game"))
     else:
         cards.append(("🛡️", "Fortress", "None", "—"))
 
-    # --- 6. Top Seed Alive ---
     top_ratings = active_df.sort_values("Rating", ascending=False)
     if not top_ratings.empty:
         cards.append(("💪", "Top Seed Alive", top_ratings.iloc[0]["Team"], "Highest Rating"))
     else:
         cards.append(("💪", "Top Seed Alive", "None", "—"))
 
-    # --- 7. Rising Power — redefined to be distinct from Dark Horse ---
-    # Dark Horse measures Rating-vs-Elo (an underdog "quality" signal).
-    # Rising Power instead measures current-form-vs-Elo (a "momentum/surge"
-    # signal using PPG), so the two cards can never coincidentally point at
-    # the same underlying math. Heavyweights are excluded from the pool
-    # outright — Elo Mod >= 0.82 or Rating >= 0.80 — so a giant like France
-    # can never qualify, regardless of how hot its current form looks.
     if not active_df.empty and "PPG" in active_df.columns and "Elo Mod" in active_df.columns:
         rp_pool = active_df[
             (active_df["Elo Mod"] < 0.82) & (active_df["Rating"] < 0.80)
         ].copy()
         if not rp_pool.empty and rp_pool["PPG"].notna().any():
-            # PPG is typically on a 0-3 scale; normalize onto the same
-            # 0-1-ish scale as Elo Mod so the gap is meaningful.
             rp_pool["form_gap"] = (rp_pool["PPG"] / 3.0) - rp_pool["Elo Mod"]
             idx = rp_pool["form_gap"].idxmax()
             row = rp_pool.loc[idx]
@@ -2885,7 +2739,6 @@ def _render_insight_dashboard(team_stats_df: pd.DataFrame, active_teams: set[str
         st.markdown(                                                                                                                                                                                                      
             """
             <style>
-            /* Compact metric cards - keep long team names readable, never truncated */
             .st-key-insight_dashboard [data-testid="stMetricValue"] {
                 font-size: 1.05rem;
                 line-height: 1.25;
@@ -2904,8 +2757,6 @@ def _render_insight_dashboard(team_stats_df: pd.DataFrame, active_teams: set[str
                 border-radius: 8px;
                 padding: 8px 10px;
             }
-            /* Mobile: let the 4-wide rows wrap into a 2x2 grid, then a single
-               stacked column, instead of squeezing/scrolling horizontally. */
             @media (max-width: 768px) {
                 .st-key-insight_dashboard [data-testid="stHorizontalBlock"] {
                     flex-wrap: wrap;
@@ -2955,18 +2806,8 @@ def render_team_ratings_tab(api_key, team_stats_df, wc_fixtures_df=None):
     if not api_key: return
     if team_stats_df.empty: return
 
-    # 1. Fetch active teams (real-world: has a SCHEDULED/TIMED/IN_PLAY fixture)
     active_teams = compute_active_teams(wc_fixtures_df) if wc_fixtures_df is not None else set()
     
-    # 2. Elimination Check — this must reflect IRL results, not depend on the
-    # World Cup Simulator tab having been run. Primary signal: any known team
-    # (from team_stats_df) with no live/upcoming real fixture is eliminated.
-    # If a Monte Carlo run *is* available in session state, union in its
-    # eliminations too (compute_eliminated_teams also flags teams that still
-    # have a scheduled "dead rubber" fixture but are already mathematically
-    # out). Guardrail: default to an empty frozenset() when there isn't enough
-    # fixture data to determine anything, so this never crashes or
-    # over-eliminates before the schedule has loaded.
     if active_teams and "Team" in team_stats_df.columns:
         all_known_teams = set(team_stats_df["Team"].dropna())
         eliminated_teams = all_known_teams - active_teams
@@ -2978,10 +2819,7 @@ def render_team_ratings_tab(api_key, team_stats_df, wc_fixtures_df=None):
     
     st.session_state["wc_eliminated_teams"] = eliminated_teams
     
-    # 3. Now render dashboard safely
     _render_insight_dashboard(team_stats_df, active_teams, eliminated_teams)
-    
-    # ... (Rest of your tab code: Top 10, etc.)
 
     st.subheader("Top 10 Teams by Rating")
     top10 = team_stats_df.head(10).sort_values("Rating")
@@ -3084,8 +2922,6 @@ def render_match_predictor_tab(api_key, team_stats_df, model_bundle, wc_fixtures
 
         hw_p, dr_p, aw_p = summarize_outcomes(matrix)
 
-        # Capture the complete projection state so the AI Tournament Analyst
-        # chatbot can reason precisely about this exact head-to-head result.
         st.session_state["latest_head_to_head"] = {
             "team_a": ta,
             "team_b": tb,
@@ -3140,7 +2976,6 @@ def render_match_predictor_tab(api_key, team_stats_df, model_bundle, wc_fixtures
         fig.update_layout(xaxis_title=f"{tb} Goals", yaxis_title=f"{ta} Goals", height=450)
         st.plotly_chart(fig, use_container_width=True)
 
-        # GOAL MARGIN DISTRIBUTION
         st.subheader("Goal Margin Distribution (First 90 Minutes)")
         st.caption("Projected structural variance of the match-up, grouped by final goal margin.")
 
@@ -3180,9 +3015,6 @@ def render_match_predictor_tab(api_key, team_stats_df, model_bundle, wc_fixtures
 
 
 def _team_is_active(team, active_teams: set[str], row: pd.Series) -> bool:
-    """Shared 'is this team still alive' rule used by both the elimination-status
-    row styling and the Battle-Tested insight card: alive if it has a live/
-    upcoming fixture, OR still shows nonzero odds in the tournament simulation."""
     has_live_fixture = bool(active_teams) and team in active_teams
     stage_cols = ("Champion %", "Final %", "Semifinal %")
     has_sim_life = any(
@@ -3204,9 +3036,6 @@ def _style_elimination_status(row: pd.Series, active_teams: set[str]) -> list[st
 
 
 def compute_eliminated_teams(results_df: pd.DataFrame, active_teams: set[str]) -> set[str]:
-    """Teams explicitly eliminated per the same rule as the elimination-status
-    row styling above. Cached to session_state by the World Cup Simulator tab so
-    the Team Ratings tab's 'Battle-Tested' card can exclude eliminated teams too."""
     if results_df is None or results_df.empty or "Team" not in results_df.columns:
         return set()
     eliminated = set()
@@ -3259,7 +3088,6 @@ def render_world_cup_tab(api_key, model_bundle):
                 fixed_results=fixed_results,
             )
             
-            # --- MANDATORY STATE SAVES ---
             st.session_state["wc_results"]     = results_df
             st.session_state["wc_groups_used"] = wc_groups
             st.session_state["wc_fixtures"]    = wc_fixtures
@@ -3269,11 +3097,10 @@ def render_world_cup_tab(api_key, model_bundle):
             st.session_state["wc_league_avg_ga"] = league_avg_ga
             st.session_state["wc_fixed_results"] = fixed_results
             
-            # IMMEDIATELY calculate and save eliminations after simulation
             active_teams = compute_active_teams(wc_fixtures)
             st.session_state["wc_eliminated_teams"] = compute_eliminated_teams(results_df, active_teams)
             st.session_state["wc_results"]     = results_df
-            st.rerun() # Refresh to update dashboard immediately
+            st.rerun()
 
     if "wc_results" in st.session_state:
         df  = st.session_state["wc_results"]
@@ -3342,10 +3169,6 @@ def render_world_cup_tab(api_key, model_bundle):
 # ============================================================================
 # 9b. MAIN BODY FRAGMENT (nav + routed tab content)
 # ============================================================================  
-# The nav bar and the tab it renders live inside one st.fragment. The 'Go →'
-# buttons in the About tab (via update_nav's on_click) and the radio nav both
-# only mutate state that this fragment reads, so Streamlit reruns *just* this
-# fragment instead of the whole page - no full-page rerun means no scroll jump.
 @st.fragment
 def render_app_body(api_key, live_df, fixtures_df, results_df, wc_fixtures_df,
                      team_stats_df, model_bundle):
@@ -3362,10 +3185,7 @@ def render_app_body(api_key, live_df, fixtures_df, results_df, wc_fixtures_df,
         render_world_cup_tab(api_key, model_bundle)
 
 
-import streamlit.components.v1 as components
-
 def render_gemini_chatbot():
-    """Renders a Gemini-powered AI Tournament Analyst chatbot aware of internal application states."""
     try:
         import google.generativeai as genai
     except ImportError:
@@ -3388,7 +3208,6 @@ def render_gemini_chatbot():
 
         genai.configure(api_key=api_key)
 
-        # ── Check for simulation state ──────────────────────────────────────
         wc_results = st.session_state.get("wc_results")
         has_simulated = wc_results is not None and not wc_results.empty
 
@@ -3450,18 +3269,6 @@ def render_gemini_chatbot():
             with st.chat_message(msg["role"]):
                 st.markdown(msg["content"])
 
-        # ── Cooldown Rate Limiting Logic (non-blocking) ─────────────────────
-        # No server-side sleep loop. Remaining time is derived purely from a
-        # timestamp diff, and the visible countdown + the single rerun-on-
-        # expiry are both handled client-side via a lightweight JS timer, so
-        # the Python process never blocks and never polls in a loop.
-        # ── Cooldown Rate Limiting Logic (non-blocking, sidebar-only rerun) ──
-        # No server-side sleep loop, and no browser-level page reload either.
-        # A hidden st.button lives in the sidebar; a small JS timer decrements
-        # a visible countdown client-side and, only once, "clicks" that hidden
-        # button when the timer hits zero. A button click is a normal Streamlit
-        # interaction — it triggers the same lightweight script rerun as any
-        # other widget, without a hard browser reload or full-page flash.
         last_time = st.session_state.get("last_chat_time", 0.0)
         cooldown_duration = 60.0
         elapsed = time.time() - last_time
@@ -3480,16 +3287,12 @@ def render_gemini_chatbot():
                 unsafe_allow_html=True,
             )
 
-            # Hidden trigger button — a real Streamlit widget, just visually
-            # hidden. Clicking it (via JS below) causes a normal script rerun.
             st.button(AUTO_RERUN_MARKER, key="tactico_cooldown_rerun_btn")
 
             components.html(
                 f"""
                 <script>
                 (function() {{
-                    // Hide the trigger button (it lives one level up, in the
-                    // real Streamlit DOM, not inside this component's iframe).
                     const doc = window.parent.document;
                     const buttons = doc.querySelectorAll('button');
                     let triggerBtn = null;
@@ -3507,7 +3310,7 @@ def render_gemini_chatbot():
                         if (remaining <= 0) {{
                             clearInterval(interval);
                             if (triggerBtn) {{
-                                triggerBtn.click();  // normal rerun, no page reload
+                                triggerBtn.click();
                             }}
                         }} else if (el) {{
                             el.textContent = remaining;
@@ -3521,9 +3324,8 @@ def render_gemini_chatbot():
             disabled_input = True
         else:
             disabled_input = False
-        # ── Client-side input length guard ──────────────────────────────────
-        # Rough token approximation: ~4 characters per token for English text.
-        MAX_INPUT_CHARS = 4000  # ~1000-token operational ceiling
+
+        MAX_INPUT_CHARS = 4000
         APPROX_CHARS_PER_TOKEN = 4
 
         if prompt := st.chat_input("Tactico is ready. Ask me anything about the simulation...", disabled=disabled_input):
@@ -3541,9 +3343,6 @@ def render_gemini_chatbot():
                     st.markdown(prompt)
 
                 with st.chat_message("assistant"):
-                    # Sequential model array fallback configuration for robust quota
-                    # management. gemini-2.0-flash has been removed — it was shut
-                    # down by Google on June 1, 2026 and would 404 every time.
                     models_to_try = [
                         "gemini-3.5-flash",
                         "gemini-3.1-flash-lite",
@@ -3565,7 +3364,7 @@ def render_gemini_chatbot():
                             chat = model.start_chat(history=[{"role": "user" if m["role"] == "user" else "model", "parts": [m["content"]]} for m in st.session_state["chat_history"][:-1]])
                             response = chat.send_message(prompt)
                             response_content = response.text
-                            break  # Break out if successful execution is achieved
+                            break
                         except Exception as exc:
                             if "429" in str(exc) or "ResourceExhausted" in str(exc):
                                 continue
