@@ -10,4 +10,5 @@ joblib
 scikit-learn
 google-generativeai
 matplotlib
-starlette<0.40.0
+streamlit>=1.62.0
+starlette>=0.37.0,<0.39.0
