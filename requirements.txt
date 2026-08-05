@@ -1,3 +1,5 @@
+streamlit==1.61.0
+starlette>=0.27.0,<0.39.0
 numpy
 pandas
 plotly
@@ -10,5 +12,3 @@ joblib
 scikit-learn
 google-generativeai
 matplotlib
-streamlit>=1.62.0
-starlette>=0.37.0,<0.39.0
